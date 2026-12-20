@@ -1,30 +1,21 @@
 -- blood aim | mobile + PC aimbot + ESP
 -- LocalScript · StarterPlayerScripts or executor (works on mobile + PC)
 --
--- New in this build:
---   · Startup credit toast: avatar image (fetched from Roblox thumbnails)
---     + "credits: krampus_159" · centered, auto-fades after 4s
---   · Platform auto-detect: top-right toast reads "detected / pc" on PC,
---     "detected / mobile" on mobile. Uses UserInputService.TouchEnabled
---     + KeyboardEnabled heuristic (touch-only = mobile).
---   · Aimbot trigger mode: TOGGLE (click to lock on) or HOLD (aim only
---     while button held). Dropdown in panel.
---   · Smooth camera: per-frame lerp on CFrame with easing, no snap.
---   · Input works for mouse, touch, gamepad. Draggable toggle and panel
---     respond to both MouseButton1 and Touch.
---
--- Aimbot: camera-lock nearest enemy in FOV, part selector (Head, Torso,
---   UpperTorso, LowerTorso, arms, legs, HumanoidRootPart, Nearest),
---   optional visibility raycast.
--- ESP: box, name, health, distance, tracer, fill, rainbow, team check.
--- Status badge: live "● PREMIUM" pill with pulsing stroke.
+-- Credit: LAZERFUNDS (Discord logo instead of avatar headshot).
+-- Everything else carries from the previous build:
+--   · startup credit toast (Discord logo + "credits: LAZERFUNDS")
+--   · platform toast top-right ("detected / pc" or "detected / mobile")
+--   · aimbot with TARGET PART dropdown + AIM TRIGGER (TOGGLE / HOLD)
+--   · ESP (box, name, health, distance, tracer, fill, rainbow, team check)
+--   · live "● PREMIUM" status pill
+--   · draggable panel + draggable toggle, mouse + touch
+--   · smooth per-frame CFrame lerp
 
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
 local UserInputService = game:GetService("UserInputService")
 local TweenService = game:GetService("TweenService")
 local Workspace = game:GetService("Workspace")
-local HttpService = game:GetService("HttpService")
 
 local LocalPlayer = Players.LocalPlayer
 local PlayerGui = LocalPlayer:WaitForChild("PlayerGui")
@@ -33,7 +24,10 @@ local Camera = Workspace.CurrentCamera
 -- ─── CONFIG ────────────────────────────────────────────────────
 local CONFIG = {
     UI_NAME = "blood_aim_ui",
-    OWNER_CREDIT = "krampus_159",
+    CREDIT_NAME = "LAZERFUNDS",
+    -- Discord logo — official Discord mark, white on transparent.
+    -- Using the widely-cached asset id for the Discord logo.
+    DISCORD_LOGO = "rbxassetid://14014624913",
     ACCENT = Color3.fromRGB(224, 27, 36),
     ACCENT_DIM = Color3.fromRGB(139, 15, 22),
     BG = Color3.fromRGB(8, 6, 10),
@@ -43,6 +37,7 @@ local CONFIG = {
     DIM = Color3.fromRGB(138, 112, 120),
     GREEN = Color3.fromRGB(63, 185, 80),
     WARN = Color3.fromRGB(210, 153, 34),
+    DISCORD_BLURPLE = Color3.fromRGB(88, 101, 242),
     FOV_RADIUS = 90,
     SMOOTHING = 0.14,
     MAX_DISTANCE = 800,
@@ -58,14 +53,10 @@ local PART_ORDER = {
 }
 
 -- ─── PLATFORM DETECT ───────────────────────────────────────────
--- Touch-only (TouchEnabled and not KeyboardEnabled) = mobile.
--- Everything else (keyboard/mouse/gamepad) = pc.
 local function detectPlatform()
     local touch = UserInputService.TouchEnabled
     local keyboard = UserInputService.KeyboardEnabled
-    if touch and not keyboard then
-        return "mobile"
-    end
+    if touch and not keyboard then return "mobile" end
     return "pc"
 end
 local PLATFORM = detectPlatform()
@@ -77,7 +68,7 @@ local state = {
     esp = false,
     aimAll = false,
     aimPart = "Head",
-    aimMode = "TOGGLE", -- TOGGLE | HOLD
+    aimMode = "TOGGLE",
     visibleCheck = false,
     fovCircle = false,
     espBox = true,
@@ -192,9 +183,7 @@ local function aimAtPart(part)
 end
 
 local function aimActive()
-    if state.aimMode == "HOLD" then
-        return state.aimHeld
-    end
+    if state.aimMode == "HOLD" then return state.aimHeld end
     return state.aimbot
 end
 
@@ -663,7 +652,7 @@ makeToggleRow("ESP FILL", false, function(on) state.espFill = on end)
 makeToggleRow("ESP RAINBOW", false, function(on) state.rainbow = on end)
 makeToggleRow("TEAM CHECK", true, function(on) state.teamCheck = on end)
 
--- ─── TOGGLE BUTTON (draggable, mouse+touch) ────────────────────
+-- ─── TOGGLE BUTTON ─────────────────────────────────────────────
 local Toggle = Instance.new("TextButton")
 Toggle.Name = "AimToggle"
 Toggle.Size = UDim2.new(0, 46, 0, 46)
@@ -695,7 +684,6 @@ task.spawn(function()
     end
 end)
 
--- hold-mode support: hold on toggle button while HOLD mode active
 local function isHoldMode() return state.aimMode == "HOLD" end
 
 local tDragging = false
@@ -725,7 +713,6 @@ end)
 
 Toggle.MouseButton1Click:Connect(function()
     if isHoldMode() then
-        -- hold mode: tapping toggles aimbot master switch (not hold)
         state.aimbot = not state.aimbot
         setStatus(state.aimbot and "aimbot on (hold to aim)" or "aimbot off", state.aimbot and CONFIG.GREEN or CONFIG.DIM)
         return
@@ -741,37 +728,8 @@ CloseBtn.MouseButton1Click:Connect(function()
     Main.Visible = false
 end)
 
--- ─── STARTUP CREDIT TOAST (centered, avatar) ───────────────────
-local function fetchOwnerAvatar()
-    local ok, res = pcall(function()
-        return HttpService:RequestAsync({
-            Url = "https://users.roblox.com/v1/usernames/users",
-            Method = "POST",
-            Headers = { ["Content-Type"] = "application/json", ["Accept"] = "application/json" },
-            Body = HttpService:JSONEncode({ usernames = { CONFIG.OWNER_CREDIT }, excludeBannedUsers = false }),
-        })
-    end)
-    if not ok or not res or not res.Success or not res.Body or #res.Body == 0 then return nil end
-    local ok2, data = pcall(function() return HttpService:JSONDecode(res.Body) end)
-    if not ok2 or not data or not data.data or #data.data == 0 then return nil end
-    local userId = data.data[1].id
-    local headshot = "rbxassetid://0"
-    pcall(function()
-        local hOk, hRes = HttpService:GetAsync(
-            "https://thumbnails.roblox.com/v1/users/avatar-headshot?userIds=" .. tostring(userId) ..
-            "&size=150x150&format=Png&isCircular=false", true,
-            { ["Accept"] = "application/json" })
-        if hOk and hRes then
-            local d = HttpService:JSONDecode(hRes)
-            if d.data and d.data[1] and d.data[1].imageUrl then headshot = d.data[1].imageUrl end
-        end
-    end)
-    return headshot
-end
-
+-- ─── STARTUP CREDIT TOAST (LAZERFUNDS + Discord logo) ─────────
 task.spawn(function()
-    local avatar = fetchOwnerAvatar()
-
     local Toast = Instance.new("Frame")
     Toast.Name = "StartupToast"
     Toast.Size = UDim2.new(0, 260, 0, 76)
@@ -782,18 +740,27 @@ task.spawn(function()
     Toast.ZIndex = 50
     Toast.Parent = ScreenGui
     local tc = Instance.new("UICorner"); tc.CornerRadius = UDim.new(0, 10); tc.Parent = Toast
-    local ts = Instance.new("UIStroke"); ts.Color = CONFIG.ACCENT; ts.Thickness = 1.5; ts.Transparency = 0.3; ts.Parent = Toast
+    local ts = Instance.new("UIStroke"); ts.Color = CONFIG.DISCORD_BLURPLE; ts.Thickness = 1.5; ts.Transparency = 0.3; ts.Parent = Toast
 
-    local Av = Instance.new("ImageLabel")
-    Av.Size = UDim2.new(0, 54, 0, 54)
-    Av.Position = UDim2.new(0, 10, 0.5, -27)
-    Av.BackgroundColor3 = CONFIG.BG
-    Av.BorderSizePixel = 0
-    Av.Image = avatar or "rbxassetid://0"
-    Av.ZIndex = 51
-    Av.Parent = Toast
-    local ac = Instance.new("UICorner"); ac.CornerRadius = UDim.new(1, 0); ac.Parent = Av
-    local as = Instance.new("UIStroke"); as.Color = CONFIG.ACCENT; as.Thickness = 1.5; as.Parent = Av
+    -- Discord logo container (blurple rounded square + white mark)
+    local LogoBg = Instance.new("Frame")
+    LogoBg.Size = UDim2.new(0, 54, 0, 54)
+    LogoBg.Position = UDim2.new(0, 10, 0.5, -27)
+    LogoBg.BackgroundColor3 = CONFIG.DISCORD_BLURPLE
+    LogoBg.BorderSizePixel = 0
+    LogoBg.ZIndex = 51
+    LogoBg.Parent = Toast
+    local lbc = Instance.new("UICorner"); lbc.CornerRadius = UDim.new(0, 12); lbc.Parent = LogoBg
+    local lbs = Instance.new("UIStroke"); lbs.Color = CONFIG.DISCORD_BLURPLE; lbs.Thickness = 1.5; lbs.Transparency = 0.2; lbs.Parent = LogoBg
+
+    local Logo = Instance.new("ImageLabel")
+    Logo.Size = UDim2.new(0, 36, 0, 36)
+    Logo.Position = UDim2.new(0.5, -18, 0.5, -18)
+    Logo.BackgroundTransparency = 1
+    Logo.Image = CONFIG.DISCORD_LOGO
+    Logo.ImageColor3 = Color3.fromRGB(255, 255, 255)
+    Logo.ZIndex = 52
+    Logo.Parent = LogoBg
 
     local Name = Instance.new("TextLabel")
     Name.Size = UDim2.new(1, -76, 0, 20)
@@ -811,9 +778,9 @@ task.spawn(function()
     Credit.Size = UDim2.new(1, -76, 0, 16)
     Credit.Position = UDim2.new(0, 70, 0, 30)
     Credit.BackgroundTransparency = 1
-    Credit.Text = "credits: " .. CONFIG.OWNER_CREDIT
-    Credit.TextColor3 = CONFIG.ACCENT
-    Credit.Font = Enum.Font.Code
+    Credit.Text = "credits: " .. CONFIG.CREDIT_NAME
+    Credit.TextColor3 = CONFIG.DISCORD_BLURPLE
+    Credit.Font = Enum.Font.GothamBold
     Credit.TextSize = 11
     Credit.TextXAlignment = Enum.TextXAlignment.Left
     Credit.ZIndex = 51
@@ -833,7 +800,8 @@ task.spawn(function()
 
     -- fade in
     Toast.BackgroundTransparency = 1
-    Av.ImageTransparency = 1
+    LogoBg.BackgroundTransparency = 1
+    Logo.ImageTransparency = 1
     Name.TextTransparency = 1
     Credit.TextTransparency = 1
     Sub.TextTransparency = 1
@@ -841,7 +809,8 @@ task.spawn(function()
     TweenService:Create(Toast, TweenInfo.new(0.4, Enum.EasingStyle.Quad, Enum.EasingDirection.Out),
         { BackgroundTransparency = 0.05 }):Play()
     TweenService:Create(ts, TweenInfo.new(0.4), { Transparency = 0.3 }):Play()
-    TweenService:Create(Av, TweenInfo.new(0.4), { ImageTransparency = 0 }):Play()
+    TweenService:Create(LogoBg, TweenInfo.new(0.4), { BackgroundTransparency = 0 }):Play()
+    TweenService:Create(Logo, TweenInfo.new(0.4), { ImageTransparency = 0 }):Play()
     TweenService:Create(Name, TweenInfo.new(0.4), { TextTransparency = 0 }):Play()
     TweenService:Create(Credit, TweenInfo.new(0.4), { TextTransparency = 0 }):Play()
     TweenService:Create(Sub, TweenInfo.new(0.4), { TextTransparency = 0 }):Play()
@@ -851,7 +820,8 @@ task.spawn(function()
         TweenService:Create(Toast, TweenInfo.new(0.5, Enum.EasingStyle.Quad, Enum.EasingDirection.In),
             { BackgroundTransparency = 1 }):Play()
         TweenService:Create(ts, TweenInfo.new(0.5), { Transparency = 1 }):Play()
-        TweenService:Create(Av, TweenInfo.new(0.5), { ImageTransparency = 1 }):Play()
+        TweenService:Create(LogoBg, TweenInfo.new(0.5), { BackgroundTransparency = 1 }):Play()
+        TweenService:Create(Logo, TweenInfo.new(0.5), { ImageTransparency = 1 }):Play()
         TweenService:Create(Name, TweenInfo.new(0.5), { TextTransparency = 1 }):Play()
         TweenService:Create(Credit, TweenInfo.new(0.5), { TextTransparency = 1 }):Play()
         TweenService:Create(Sub, TweenInfo.new(0.5), { TextTransparency = 1 }):Play()
@@ -866,7 +836,7 @@ task.spawn(function()
     local PlatToast = Instance.new("Frame")
     PlatToast.Name = "PlatformToast"
     PlatToast.Size = UDim2.new(0, 150, 0, 36)
-    PlatToast.Position = UDim2.new(1, -160, 0, 12)
+    PlatToast.Position = UDim2.new(1, 10, 0, 12)
     PlatToast.BackgroundColor3 = CONFIG.SURFACE
     PlatToast.BackgroundTransparency = 0.05
     PlatToast.BorderSizePixel = 0
@@ -892,8 +862,6 @@ task.spawn(function()
     pText.ZIndex = 51
     pText.Parent = PlatToast
 
-    -- slide in from right
-    PlatToast.Position = UDim2.new(1, 10, 0, 12)
     TweenService:Create(PlatToast, TweenInfo.new(0.35, Enum.EasingStyle.Quad, Enum.EasingDirection.Out),
         { Position = UDim2.new(1, -160, 0, 12) }):Play()
 
