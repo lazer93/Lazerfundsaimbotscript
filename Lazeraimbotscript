@@ -7,8 +7,10 @@
 --   · WALL CHECK — raycast LOS from camera to target part, occluders block
 --   · tracers anchor at screen center (AnchorPoint 0,0.5) and end at box top-center
 --   · ESP health number (hp) drawn on the health bar
---   · jitter removed: character lookups cached per-frame, color writes only on state flip
 --   · FRIEND CHECK — GetFriendsAsync on local player, cached, skips friends in aimbot + ESP
+--   · ESP cleanup on death/respawn (no stuck boxes)
+--   · NO RECOIL toggle — pins camera rotation while held
+--   · aimbot is STICKY — hard snap, no lerp
 
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
@@ -38,12 +40,11 @@ local CONFIG = {
     FOV_MIN = 30,
     FOV_MAX = 300,
     FOV_RADIUS = 90,
-    SMOOTHING = 0.14,
     MAX_DISTANCE = 800,
     ESP_COLOR = Color3.fromRGB(255, 60, 60),
     TRACER_COLOR = Color3.fromRGB(224, 27, 36),
     RAINBOW_SPEED = 0.4,
-    FRIEND_REFRESH = 30,   -- seconds between friend list refreshes
+    FRIEND_REFRESH = 30,
 }
 
 local PART_ORDER = {
@@ -71,6 +72,7 @@ local state = {
     aimMode = "TOGGLE",
     wallCheck = false,
     friendCheck = true,
+    noRecoil = false,
     fovCircle = false,
     espBox = true,
     espName = true,
@@ -88,7 +90,7 @@ local state = {
 }
 
 -- ─── FRIEND CACHE ──────────────────────────────────────────────
-local friends = {}          -- [userId] = true
+local friends = {}
 local friendsReady = false
 local lastFriendFetch = 0
 
@@ -162,7 +164,7 @@ local function worldToScreen(vec3)
     return Vector2.new(screen.X, screen.Y), screen.Z
 end
 
--- ─── CHARACTER CACHE (anti-jitter) ─────────────────────────────
+-- ─── CHARACTER CACHE ───────────────────────────────────────────
 local charCache = {}
 
 local function getChar(plr)
@@ -206,7 +208,7 @@ local function getPartForPlayer(plr)
     return c.char:FindFirstChild(state.aimPart)
 end
 
--- ─── WALL CHECK (raycast LOS) ──────────────────────────────────
+-- ─── WALL CHECK ────────────────────────────────────────────────
 local function hasLineOfSight(part)
     if not state.wallCheck then return true end
     local camPos = Camera.CFrame.Position
@@ -242,6 +244,25 @@ local function isEnemy(plr)
     return true
 end
 
+-- ─── NO RECOIL ─────────────────────────────────────────────────
+local recoilRef = nil
+
+RunService.RenderStepped:Connect(function()
+    if not state.noRecoil then
+        recoilRef = nil
+        return
+    end
+    -- Capture the reference orientation once, then re-pin the camera to it.
+    -- Roblox recoil is applied to the camera's rotation after user input;
+    -- re-writing the CFrame each frame with the held reference kills it.
+    if not recoilRef then
+        recoilRef = Camera.CFrame
+    else
+        local pos = Camera.CFrame.Position
+        Camera.CFrame = CFrame.new(pos) * recoilRef.Rotation
+    end
+end)
+
 -- ─── AIMBOT ────────────────────────────────────────────────────
 local function getTargets()
     local list = {}
@@ -267,9 +288,9 @@ local function getTargets()
     return list
 end
 
+-- STICKY AIM — no lerp, snap straight onto the target part each frame.
 local function aimAtPart(part)
-    local goal = CFrame.new(Camera.CFrame.Position, part.Position)
-    Camera.CFrame = Camera.CFrame:Lerp(goal, CONFIG.SMOOTHING)
+    Camera.CFrame = CFrame.new(Camera.CFrame.Position, part.Position)
 end
 
 local function aimActive()
@@ -395,14 +416,24 @@ local function removeESP(plr)
     state.espCache[plr] = nil
 end
 
+-- Hard-purge: destroy every ESP entry for a player, no questions.
+local function purgePlayer(plr)
+    removeESP(plr)
+end
+
+local function hideESP(e)
+    e.box.Visible = false
+    e.name.Visible = false
+    e.healthBg.Visible = false
+    e.health.Visible = false
+    e.healthNum.Visible = false
+    e.dist.Visible = false
+    e.tracer.Visible = false
+end
+
 local function updateESP()
     if not state.esp then
-        for _, e in pairs(state.espCache) do
-            for _, obj in pairs(e) do
-                if typeof(obj) == "Instance" and obj.Parent then obj:Destroy() end
-            end
-        end
-        state.espCache = {}
+        for plr in pairs(state.espCache) do removeESP(plr) end
         return
     end
     local viewport = Camera.ViewportSize
@@ -413,14 +444,14 @@ local function updateESP()
     for _, plr in ipairs(Players:GetPlayers()) do
         if plr ~= LocalPlayer and isEnemy(plr) then
             local c = getChar(plr)
-            if c and c.head and c.root and c.hum then
-                createESP(plr)
-                local e = state.espCache[plr]
+            if c and c.char and c.hum and c.hum.Health > 0 then
                 local char = c.char
                 local head = char:FindFirstChild("Head")
                 local root = char:FindFirstChild("HumanoidRootPart")
                 local hum = char:FindFirstChildOfClass("Humanoid")
-                if head and root and hum then
+                if head and root and hum and hum.Health > 0 then
+                    createESP(plr)
+                    local e = state.espCache[plr]
                     local topPos, topDepth = worldToScreen(head.Position + Vector3.new(0, 1.5, 0))
                     local botPos, botDepth = worldToScreen(root.Position - Vector3.new(0, 3, 0))
                     if topPos and botPos and topDepth > 0 and botDepth > 0 then
@@ -488,31 +519,41 @@ local function updateESP()
                         end
                         e._wasRainbow = rainbowNow
                     else
-                        e.box.Visible = false
-                        e.name.Visible = false
-                        e.healthBg.Visible = false
-                        e.health.Visible = false
-                        e.healthNum.Visible = false
-                        e.dist.Visible = false
-                        e.tracer.Visible = false
+                        hideESP(state.espCache[plr] or e)
                     end
+                else
+                    -- dead or no parts → destroy
+                    removeESP(plr)
                 end
+            else
+                -- dead, no char, or no humanoid → destroy
+                removeESP(plr)
             end
+        elseif state.espCache[plr] then
+            removeESP(plr)
         end
     end
+    -- stray cache entries for players no longer in game / dead
     for plr in pairs(state.espCache) do
-        if not plr.Parent or not plr.Character or isFriend(plr) then removeESP(plr) end
+        if not plr.Parent or not plr.Character then
+            removeESP(plr)
+        else
+            local h = plr.Character:FindFirstChildOfClass("Humanoid")
+            if not h or h.Health <= 0 then
+                removeESP(plr)
+            end
+        end
     end
 end
 
 RunService.RenderStepped:Connect(updateESP)
 Players.PlayerRemoving:Connect(function(plr) removeESP(plr) end)
 
--- ─── MAIN PANEL (240x448) ──────────────────────────────────────
+-- ─── MAIN PANEL (240x476) ──────────────────────────────────────
 local Main = Instance.new("Frame")
 Main.Name = "Main"
-Main.Size = UDim2.new(0, 240, 0, 448)
-Main.Position = UDim2.new(0.5, -120, 0.5, -224)
+Main.Size = UDim2.new(0, 240, 0, 476)
+Main.Position = UDim2.new(0.5, -120, 0.5, -238)
 Main.BackgroundColor3 = CONFIG.SURFACE
 Main.BackgroundTransparency = 0.05
 Main.BorderSizePixel = 0
@@ -836,6 +877,10 @@ end)
 
 makeToggleRow("AIM ALL IN FOV", false, function(on) state.aimAll = on end)
 makeToggleRow("WALL CHECK", false, function(on) state.wallCheck = on end)
+makeToggleRow("NO RECOIL", false, function(on)
+    state.noRecoil = on
+    setStatus(on and "no recoil on" or "no recoil off", on and CONFIG.GREEN or CONFIG.DIM)
+end)
 makeToggleRow("FOV CIRCLE", false, function(on) state.fovCircle = on end)
 makeToggleRow("ESP", false, function(on)
     state.esp = on
@@ -931,7 +976,7 @@ CloseBtn.MouseButton1Click:Connect(function()
     Main.Visible = false
 end)
 
--- ─── STARTUP CREDIT TOAST (LAZERFUNDS + Discord logo) ─────────
+-- ─── STARTUP CREDIT TOAST ──────────────────────────────────────
 task.spawn(function()
     local Toast = Instance.new("Frame")
     Toast.Name = "StartupToast"
@@ -1031,7 +1076,7 @@ task.spawn(function()
     end
 end)
 
--- ─── PLATFORM TOAST (top-right) ────────────────────────────────
+-- ─── PLATFORM TOAST ────────────────────────────────────────────
 task.spawn(function()
     task.wait(0.5)
     local PlatToast = Instance.new("Frame")
