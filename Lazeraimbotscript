@@ -1,0 +1,910 @@
+-- blood aim | mobile + PC aimbot + ESP
+-- LocalScript · StarterPlayerScripts or executor (works on mobile + PC)
+--
+-- New in this build:
+--   · Startup credit toast: avatar image (fetched from Roblox thumbnails)
+--     + "credits: krampus_159" · centered, auto-fades after 4s
+--   · Platform auto-detect: top-right toast reads "detected / pc" on PC,
+--     "detected / mobile" on mobile. Uses UserInputService.TouchEnabled
+--     + KeyboardEnabled heuristic (touch-only = mobile).
+--   · Aimbot trigger mode: TOGGLE (click to lock on) or HOLD (aim only
+--     while button held). Dropdown in panel.
+--   · Smooth camera: per-frame lerp on CFrame with easing, no snap.
+--   · Input works for mouse, touch, gamepad. Draggable toggle and panel
+--     respond to both MouseButton1 and Touch.
+--
+-- Aimbot: camera-lock nearest enemy in FOV, part selector (Head, Torso,
+--   UpperTorso, LowerTorso, arms, legs, HumanoidRootPart, Nearest),
+--   optional visibility raycast.
+-- ESP: box, name, health, distance, tracer, fill, rainbow, team check.
+-- Status badge: live "● PREMIUM" pill with pulsing stroke.
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local TweenService = game:GetService("TweenService")
+local Workspace = game:GetService("Workspace")
+local HttpService = game:GetService("HttpService")
+
+local LocalPlayer = Players.LocalPlayer
+local PlayerGui = LocalPlayer:WaitForChild("PlayerGui")
+local Camera = Workspace.CurrentCamera
+
+-- ─── CONFIG ────────────────────────────────────────────────────
+local CONFIG = {
+    UI_NAME = "blood_aim_ui",
+    OWNER_CREDIT = "krampus_159",
+    ACCENT = Color3.fromRGB(224, 27, 36),
+    ACCENT_DIM = Color3.fromRGB(139, 15, 22),
+    BG = Color3.fromRGB(8, 6, 10),
+    SURFACE = Color3.fromRGB(18, 10, 14),
+    BORDER = Color3.fromRGB(42, 20, 24),
+    TEXT = Color3.fromRGB(240, 230, 232),
+    DIM = Color3.fromRGB(138, 112, 120),
+    GREEN = Color3.fromRGB(63, 185, 80),
+    WARN = Color3.fromRGB(210, 153, 34),
+    FOV_RADIUS = 90,
+    SMOOTHING = 0.14,
+    MAX_DISTANCE = 800,
+    ESP_COLOR = Color3.fromRGB(255, 60, 60),
+    TRACER_COLOR = Color3.fromRGB(224, 27, 36),
+    RAINBOW_SPEED = 0.4,
+}
+
+local PART_ORDER = {
+    "Head", "UpperTorso", "Torso", "LowerTorso",
+    "LeftArm", "RightArm", "LeftLeg", "RightLeg",
+    "HumanoidRootPart", "Nearest",
+}
+
+-- ─── PLATFORM DETECT ───────────────────────────────────────────
+-- Touch-only (TouchEnabled and not KeyboardEnabled) = mobile.
+-- Everything else (keyboard/mouse/gamepad) = pc.
+local function detectPlatform()
+    local touch = UserInputService.TouchEnabled
+    local keyboard = UserInputService.KeyboardEnabled
+    if touch and not keyboard then
+        return "mobile"
+    end
+    return "pc"
+end
+local PLATFORM = detectPlatform()
+
+-- ─── STATE ─────────────────────────────────────────────────────
+local state = {
+    aimbot = false,
+    aimHeld = false,
+    esp = false,
+    aimAll = false,
+    aimPart = "Head",
+    aimMode = "TOGGLE", -- TOGGLE | HOLD
+    visibleCheck = false,
+    fovCircle = false,
+    espBox = true,
+    espName = true,
+    espHealth = true,
+    espDistance = true,
+    espTracer = true,
+    teamCheck = true,
+    rainbow = false,
+    espFill = false,
+    espCache = {},
+    aimTarget = nil,
+    fovCircleObj = nil,
+    holdActive = false,
+}
+
+-- ─── CLEANUP ───────────────────────────────────────────────────
+local old = PlayerGui:FindFirstChild(CONFIG.UI_NAME)
+if old then old:Destroy() end
+
+local ScreenGui = Instance.new("ScreenGui")
+ScreenGui.Name = CONFIG.UI_NAME
+ScreenGui.ResetOnSpawn = false
+ScreenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+ScreenGui.IgnoreGuiInset = true
+ScreenGui.Parent = PlayerGui
+
+-- ─── FOV CIRCLE ────────────────────────────────────────────────
+local fovCircle = Instance.new("Frame")
+fovCircle.Size = UDim2.new(0, CONFIG.FOV_RADIUS * 2, 0, CONFIG.FOV_RADIUS * 2)
+fovCircle.Position = UDim2.new(0.5, -CONFIG.FOV_RADIUS, 0.5, -CONFIG.FOV_RADIUS)
+fovCircle.BackgroundTransparency = 1
+fovCircle.Visible = false
+fovCircle.ZIndex = 6
+fovCircle.Parent = ScreenGui
+local fovCorner = Instance.new("UICorner"); fovCorner.CornerRadius = UDim.new(1, 0); fovCorner.Parent = fovCircle
+local fovStroke = Instance.new("UIStroke"); fovStroke.Color = CONFIG.ACCENT; fovStroke.Thickness = 1.5; fovStroke.Transparency = 0.3; fovStroke.Parent = fovCircle
+state.fovCircleObj = fovCircle
+
+-- ─── WORLD TO SCREEN ───────────────────────────────────────────
+local function worldToScreen(vec3)
+    local ok, screen = pcall(function() return Camera:WorldToViewportPoint(vec3) end)
+    if not ok then return nil end
+    return Vector2.new(screen.X, screen.Y), screen.Z
+end
+
+local function getPartForPlayer(plr)
+    local char = plr.Character
+    if not char then return nil end
+    if state.aimPart == "Nearest" then
+        local best, bestDist = nil, math.huge
+        local camPos = Camera.CFrame.Position
+        for _, desc in ipairs(char:GetDescendants()) do
+            if desc:IsA("BasePart") and desc.Name ~= "HumanoidRootPart" then
+                local d = (desc.Position - camPos).Magnitude
+                if d < bestDist then bestDist = d; best = desc end
+            end
+        end
+        return best
+    end
+    return char:FindFirstChild(state.aimPart)
+end
+
+local function isVisible(part)
+    if not state.visibleCheck then return true end
+    local camPos = Camera.CFrame.Position
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    local char = LocalPlayer.Character
+    params.FilterDescendantsInstances = char and char:GetDescendants() or {}
+    local res = Workspace:Raycast(camPos, part.Position - camPos, params)
+    if not res then return true end
+    return res.Instance:IsDescendantOf(part.Parent)
+end
+
+local function isEnemy(plr)
+    if plr == LocalPlayer then return false end
+    if not state.teamCheck then return true end
+    local myTeam = LocalPlayer.Team
+    if myTeam and plr.Team == myTeam then return false end
+    return true
+end
+
+-- ─── AIMBOT ────────────────────────────────────────────────────
+local function getTargets()
+    local list = {}
+    for _, plr in ipairs(Players:GetPlayers()) do
+        if isEnemy(plr) and plr.Character then
+            local part = getPartForPlayer(plr)
+            if part then
+                local screenPos, depth = worldToScreen(part.Position)
+                if screenPos and depth > 0 then
+                    local center = Vector2.new(Camera.ViewportSize.X / 2, Camera.ViewportSize.Y / 2)
+                    local dist = (screenPos - center).Magnitude
+                    if dist <= CONFIG.FOV_RADIUS then
+                        local worldDist = (part.Position - Camera.CFrame.Position).Magnitude
+                        if worldDist <= CONFIG.MAX_DISTANCE then
+                            table.insert(list, { plr = plr, part = part, screen = screenPos, dist = dist, worldDist = worldDist })
+                        end
+                    end
+                end
+            end
+        end
+    end
+    table.sort(list, function(a, b) return a.dist < b.dist end)
+    return list
+end
+
+local function aimAtPart(part)
+    local goal = CFrame.new(Camera.CFrame.Position, part.Position)
+    Camera.CFrame = Camera.CFrame:Lerp(goal, CONFIG.SMOOTHING)
+end
+
+local function aimActive()
+    if state.aimMode == "HOLD" then
+        return state.aimHeld
+    end
+    return state.aimbot
+end
+
+RunService.RenderStepped:Connect(function()
+    fovCircle.Visible = state.fovCircle and aimActive()
+    if not aimActive() then
+        state.aimTarget = nil
+        return
+    end
+    local targets = getTargets()
+    if #targets == 0 then
+        state.aimTarget = nil
+        return
+    end
+    if state.aimAll then
+        for _, t in ipairs(targets) do aimAtPart(t.part) end
+        state.aimTarget = targets[1].plr
+    else
+        local target = targets[1]
+        if isVisible(target.part) then
+            aimAtPart(target.part)
+            state.aimTarget = target.plr
+        end
+    end
+end)
+
+-- ─── ESP ───────────────────────────────────────────────────────
+local ESPFolder = Instance.new("Folder")
+ESPFolder.Name = "ESP"
+ESPFolder.Parent = ScreenGui
+
+local function createESP(plr)
+    if state.espCache[plr] then return end
+    local box = Instance.new("Frame")
+    box.Name = "Box"
+    box.BackgroundTransparency = 1
+    box.BorderSizePixel = 0
+    box.ZIndex = 4
+    box.Parent = ESPFolder
+    local boxStroke = Instance.new("UIStroke")
+    boxStroke.Color = CONFIG.ESP_COLOR
+    boxStroke.Thickness = 1.5
+    boxStroke.Parent = box
+
+    local fill = Instance.new("Frame")
+    fill.Name = "Fill"
+    fill.Size = UDim2.new(1, 0, 1, 0)
+    fill.BackgroundColor3 = CONFIG.ESP_COLOR
+    fill.BackgroundTransparency = 0.8
+    fill.BorderSizePixel = 0
+    fill.ZIndex = 3
+    fill.Visible = false
+    fill.Parent = box
+
+    local nameLbl = Instance.new("TextLabel")
+    nameLbl.Name = "Name"
+    nameLbl.BackgroundTransparency = 1
+    nameLbl.TextColor3 = CONFIG.TEXT
+    nameLbl.Font = Enum.Font.GothamBold
+    nameLbl.TextSize = 11
+    nameLbl.TextStrokeTransparency = 0.3
+    nameLbl.ZIndex = 5
+    nameLbl.Parent = box
+
+    local healthBg = Instance.new("Frame")
+    healthBg.Name = "HealthBg"
+    healthBg.BackgroundColor3 = Color3.fromRGB(20, 20, 20)
+    healthBg.BorderSizePixel = 0
+    healthBg.ZIndex = 4
+    healthBg.Parent = box
+
+    local healthBar = Instance.new("Frame")
+    healthBar.Name = "Health"
+    healthBar.BackgroundColor3 = CONFIG.GREEN
+    healthBar.BorderSizePixel = 0
+    healthBar.ZIndex = 5
+    healthBar.Parent = healthBg
+
+    local distLbl = Instance.new("TextLabel")
+    distLbl.Name = "Dist"
+    distLbl.BackgroundTransparency = 1
+    distLbl.TextColor3 = CONFIG.DIM
+    distLbl.Font = Enum.Font.Code
+    distLbl.TextSize = 9
+    distLbl.TextStrokeTransparency = 0.3
+    distLbl.ZIndex = 5
+    distLbl.Parent = box
+
+    local tracer = Instance.new("Frame")
+    tracer.Name = "Tracer"
+    tracer.BackgroundColor3 = CONFIG.TRACER_COLOR
+    tracer.BorderSizePixel = 0
+    tracer.ZIndex = 3
+    tracer.Parent = ESPFolder
+
+    state.espCache[plr] = {
+        box = box, stroke = boxStroke, fill = fill,
+        name = nameLbl, healthBg = healthBg, health = healthBar,
+        dist = distLbl, tracer = tracer,
+    }
+end
+
+local function removeESP(plr)
+    local e = state.espCache[plr]
+    if not e then return end
+    for _, obj in pairs(e) do
+        if typeof(obj) == "Instance" and obj.Parent then obj:Destroy() end
+    end
+    state.espCache[plr] = nil
+end
+
+local function updateESP()
+    if not state.esp then
+        for _, e in pairs(state.espCache) do
+            for _, obj in pairs(e) do
+                if typeof(obj) == "Instance" and obj.Parent then obj:Destroy() end
+            end
+        end
+        state.espCache = {}
+        return
+    end
+    local viewport = Camera.ViewportSize
+    local center = Vector2.new(viewport.X / 2, viewport.Y / 2)
+
+    for _, plr in ipairs(Players:GetPlayers()) do
+        if plr ~= LocalPlayer and plr.Character and isEnemy(plr) then
+            createESP(plr)
+            local e = state.espCache[plr]
+            local char = plr.Character
+            local head = char:FindFirstChild("Head")
+            local root = char:FindFirstChild("HumanoidRootPart")
+            local hum = char:FindFirstChildOfClass("Humanoid")
+            if head and root and hum then
+                local topPos, topDepth = worldToScreen(head.Position + Vector3.new(0, 1.5, 0))
+                local botPos, botDepth = worldToScreen(root.Position - Vector3.new(0, 3, 0))
+                if topPos and botPos and topDepth > 0 and botDepth > 0 then
+                    local height = math.abs(botPos.Y - topPos.Y)
+                    local width = height * 0.55
+                    local x = topPos.X - width / 2
+                    local y = topPos.Y
+
+                    e.box.Visible = state.espBox
+                    e.box.Position = UDim2.new(0, x, 0, y)
+                    e.box.Size = UDim2.new(0, width, 0, height)
+                    e.box.BackgroundTransparency = state.espFill and 0.8 or 1
+                    e.fill.Visible = state.espFill
+                    e.fill.BackgroundColor3 = e.stroke.Color
+
+                    e.name.Visible = state.espName
+                    e.name.Text = plr.Name
+                    e.name.Size = UDim2.new(0, 160, 0, 14)
+                    e.name.Position = UDim2.new(0.5, -80, 0, -16)
+                    e.name.TextXAlignment = Enum.TextXAlignment.Center
+
+                    e.healthBg.Visible = state.espHealth
+                    e.healthBg.Position = UDim2.new(0, -6, 0, 0)
+                    e.healthBg.Size = UDim2.new(0, 4, 0, height)
+                    e.healthBg.BackgroundColor3 = Color3.fromRGB(20, 20, 20)
+                    e.healthBg.ZIndex = 4
+                    e.health.Visible = state.espHealth
+                    local hp = hum.Health / hum.MaxHealth
+                    e.health.Position = UDim2.new(0, 0, 1, -hp * height)
+                    e.health.Size = UDim2.new(0, 4, 0, hp * height)
+                    e.health.BackgroundColor3 = Color3.fromRGB(255 * (1 - hp), 200 * hp, 60)
+
+                    e.dist.Visible = state.espDistance
+                    local dist = (root.Position - Camera.CFrame.Position).Magnitude
+                    e.dist.Text = string.format("%d studs", math.floor(dist))
+                    e.dist.Size = UDim2.new(0, 100, 0, 12)
+                    e.dist.Position = UDim2.new(0.5, -50, 1, 2)
+                    e.dist.TextXAlignment = Enum.TextXAlignment.Center
+
+                    e.tracer.Visible = state.espTracer
+                    if state.espTracer then
+                        local from = center
+                        local to = Vector2.new(x + width / 2, y)
+                        local delta = to - from
+                        local length = delta.Magnitude
+                        local angle = math.deg(math.atan2(delta.Y, delta.X))
+                        e.tracer.Position = UDim2.new(0, from.X, 0, from.Y)
+                        e.tracer.Size = UDim2.new(0, length, 0, 1)
+                        e.tracer.Rotation = angle
+                        e.tracer.AnchorPoint = Vector2.new(0, 0.5)
+                    end
+
+                    if state.rainbow then
+                        local hue = (tick() * CONFIG.RAINBOW_SPEED) % 1
+                        local col = Color3.fromHSV(hue, 0.85, 1)
+                        e.stroke.Color = col
+                        e.name.TextColor3 = col
+                        e.tracer.BackgroundColor3 = col
+                    else
+                        e.stroke.Color = CONFIG.ESP_COLOR
+                        e.name.TextColor3 = CONFIG.TEXT
+                        e.tracer.BackgroundColor3 = CONFIG.TRACER_COLOR
+                    end
+                else
+                    e.box.Visible = false
+                    e.name.Visible = false
+                    e.healthBg.Visible = false
+                    e.health.Visible = false
+                    e.dist.Visible = false
+                    e.tracer.Visible = false
+                end
+            end
+        end
+    end
+    for plr in pairs(state.espCache) do
+        if not plr.Parent or not plr.Character then removeESP(plr) end
+    end
+end
+
+RunService.RenderStepped:Connect(updateESP)
+Players.PlayerRemoving:Connect(function(plr) removeESP(plr) end)
+
+-- ─── MAIN PANEL (240x320) ──────────────────────────────────────
+local Main = Instance.new("Frame")
+Main.Name = "Main"
+Main.Size = UDim2.new(0, 240, 0, 320)
+Main.Position = UDim2.new(0.5, -120, 0.5, -160)
+Main.BackgroundColor3 = CONFIG.SURFACE
+Main.BackgroundTransparency = 0.05
+Main.BorderSizePixel = 0
+Main.Visible = false
+Main.ZIndex = 10
+Main.ClipsDescendants = true
+Main.Parent = ScreenGui
+local mc = Instance.new("UICorner"); mc.CornerRadius = UDim.new(0, 8); mc.Parent = Main
+local ms = Instance.new("UIStroke"); ms.Color = CONFIG.BORDER; ms.Thickness = 1; ms.Transparency = 0.15; ms.Parent = Main
+
+local Header = Instance.new("Frame")
+Header.Size = UDim2.new(1, 0, 0, 30)
+Header.BackgroundColor3 = CONFIG.BG
+Header.BackgroundTransparency = 0.25
+Header.BorderSizePixel = 0
+Header.ZIndex = 11
+Header.Parent = Main
+local hc = Instance.new("UICorner"); hc.CornerRadius = UDim.new(0, 8); hc.Parent = Header
+local hf = Instance.new("Frame")
+hf.Size = UDim2.new(1, 0, 0.5, 0); hf.Position = UDim2.new(0, 0, 0.5, 0)
+hf.BackgroundColor3 = CONFIG.BG; hf.BackgroundTransparency = 0.25; hf.BorderSizePixel = 0; hf.ZIndex = 11; hf.Parent = Header
+
+local dot = Instance.new("Frame")
+dot.Size = UDim2.new(0, 8, 0, 8); dot.Position = UDim2.new(0, 10, 0.5, -4)
+dot.BackgroundColor3 = CONFIG.ACCENT; dot.BorderSizePixel = 0; dot.ZIndex = 12; dot.Parent = Header
+local dc = Instance.new("UICorner"); dc.CornerRadius = UDim.new(1, 0); dc.Parent = dot
+
+local Title = Instance.new("TextLabel")
+Title.Size = UDim2.new(1, -140, 1, 0); Title.Position = UDim2.new(0, 24, 0, 0)
+Title.BackgroundTransparency = 1; Title.Text = "blood aim"
+Title.TextColor3 = CONFIG.TEXT; Title.TextXAlignment = Enum.TextXAlignment.Left
+Title.Font = Enum.Font.GothamBold; Title.TextSize = 11; Title.ZIndex = 12; Title.Parent = Header
+
+local StatusBadge = Instance.new("TextLabel")
+StatusBadge.Size = UDim2.new(0, 72, 0, 16)
+StatusBadge.Position = UDim2.new(1, -98, 0.5, -8)
+StatusBadge.BackgroundColor3 = CONFIG.BG
+StatusBadge.BackgroundTransparency = 0.4
+StatusBadge.TextColor3 = CONFIG.GREEN
+StatusBadge.Font = Enum.Font.GothamBold
+StatusBadge.TextSize = 9
+StatusBadge.Text = "● PREMIUM"
+StatusBadge.ZIndex = 12
+StatusBadge.Parent = Header
+local sbc = Instance.new("UICorner"); sbc.CornerRadius = UDim.new(0, 8); sbc.Parent = StatusBadge
+local sbs = Instance.new("UIStroke"); sbs.Color = CONFIG.GREEN; sbs.Thickness = 1; sbs.Transparency = 0.5; sbs.Parent = StatusBadge
+
+task.spawn(function()
+    while StatusBadge.Parent do
+        pcall(function()
+            TweenService:Create(sbs, TweenInfo.new(1, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut),
+                { Transparency = 0.15 }):Play()
+        end)
+        task.wait(1)
+        if not StatusBadge.Parent then break end
+        pcall(function()
+            TweenService:Create(sbs, TweenInfo.new(1, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut),
+                { Transparency = 0.6 }):Play()
+        end)
+        task.wait(1)
+    end
+end)
+
+local CloseBtn = Instance.new("TextButton")
+CloseBtn.Size = UDim2.new(0, 20, 0, 20); CloseBtn.Position = UDim2.new(1, -24, 0.5, -10)
+CloseBtn.BackgroundColor3 = CONFIG.BG; CloseBtn.BackgroundTransparency = 0.35
+CloseBtn.Text = "×"; CloseBtn.TextColor3 = CONFIG.DIM; CloseBtn.TextSize = 14
+CloseBtn.Font = Enum.Font.GothamBold; CloseBtn.ZIndex = 12; CloseBtn.Parent = Header
+local cc = Instance.new("UICorner"); cc.CornerRadius = UDim.new(0, 4); cc.Parent = CloseBtn
+
+local dragging, dragStart, startPos = false, nil, nil
+Header.InputBegan:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+        dragging = true; dragStart = input.Position; startPos = Main.Position
+        input.Changed:Connect(function()
+            if input.UserInputState == Enum.UserInputState.End then dragging = false end
+        end)
+    end
+end)
+UserInputService.InputChanged:Connect(function(input)
+    if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+        local delta = input.Position - dragStart
+        Main.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
+    end
+end)
+
+local Content = Instance.new("Frame")
+Content.Size = UDim2.new(1, -16, 1, -40); Content.Position = UDim2.new(0, 8, 0, 36)
+Content.BackgroundTransparency = 1; Content.ZIndex = 11; Content.Parent = Main
+
+local Scroll = Instance.new("ScrollingFrame")
+Scroll.Size = UDim2.new(1, 0, 1, -20); Scroll.Position = UDim2.new(0, 0, 0, 0)
+Scroll.BackgroundTransparency = 1; Scroll.BorderSizePixel = 0
+Scroll.ScrollBarThickness = 3; Scroll.ScrollBarImageColor3 = CONFIG.ACCENT_DIM
+Scroll.CanvasSize = UDim2.new(0, 0, 0, 0)
+Scroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+Scroll.ZIndex = 11; Scroll.Parent = Content
+
+local List = Instance.new("UIListLayout")
+List.Padding = UDim.new(0, 4)
+List.SortOrder = Enum.SortOrder.LayoutOrder
+List.Parent = Scroll
+
+local Status = Instance.new("TextLabel")
+Status.Size = UDim2.new(1, 0, 0, 16); Status.Position = UDim2.new(0, 0, 1, -18)
+Status.BackgroundTransparency = 1; Status.Text = "ready"
+Status.TextColor3 = CONFIG.DIM; Status.Font = Enum.Font.Code
+Status.TextSize = 9; Status.TextXAlignment = Enum.TextXAlignment.Left
+Status.ZIndex = 12; Status.Parent = Content
+
+local function setStatus(text, color)
+    Status.Text = text
+    Status.TextColor3 = color or CONFIG.DIM
+end
+
+-- ─── ROW BUILDERS ──────────────────────────────────────────────
+local function makeToggleRow(label, initial, callback)
+    local row = Instance.new("Frame")
+    row.Size = UDim2.new(1, 0, 0, 28)
+    row.BackgroundColor3 = CONFIG.BG
+    row.BackgroundTransparency = 0.35
+    row.BorderSizePixel = 0
+    row.ZIndex = 12
+    row.Parent = Scroll
+    local rc = Instance.new("UICorner"); rc.CornerRadius = UDim.new(0, 5); rc.Parent = row
+
+    local lbl = Instance.new("TextLabel")
+    lbl.Size = UDim2.new(1, -50, 1, 0); lbl.Position = UDim2.new(0, 8, 0, 0)
+    lbl.BackgroundTransparency = 1; lbl.Text = label
+    lbl.TextColor3 = CONFIG.TEXT; lbl.Font = Enum.Font.Code
+    lbl.TextSize = 10; lbl.TextXAlignment = Enum.TextXAlignment.Left
+    lbl.ZIndex = 13; lbl.Parent = row
+
+    local track = Instance.new("Frame")
+    track.Size = UDim2.new(0, 34, 0, 16); track.Position = UDim2.new(1, -42, 0.5, -8)
+    track.BackgroundColor3 = CONFIG.BG; track.BorderSizePixel = 0
+    track.ZIndex = 13; track.Parent = row
+    local tc = Instance.new("UICorner"); tc.CornerRadius = UDim.new(1, 0); tc.Parent = track
+    local ts = Instance.new("UIStroke"); ts.Color = CONFIG.DIM; ts.Thickness = 1.2; ts.Parent = track
+
+    local knob = Instance.new("Frame")
+    knob.Size = UDim2.new(0, 12, 0, 12); knob.Position = UDim2.new(0, 2, 0.5, -6)
+    knob.BackgroundColor3 = CONFIG.DIM; knob.BorderSizePixel = 0
+    knob.ZIndex = 14; knob.Parent = track
+    local kc = Instance.new("UICorner"); kc.CornerRadius = UDim.new(1, 0); kc.Parent = knob
+
+    local on = initial
+    local function render()
+        if on then
+            track.BackgroundColor3 = CONFIG.ACCENT_DIM
+            ts.Color = CONFIG.ACCENT
+            knob.BackgroundColor3 = CONFIG.TEXT
+            TweenService:Create(knob, TweenInfo.new(0.15), { Position = UDim2.new(1, -14, 0.5, -6) }):Play()
+        else
+            track.BackgroundColor3 = CONFIG.BG
+            ts.Color = CONFIG.DIM
+            knob.BackgroundColor3 = CONFIG.DIM
+            TweenService:Create(knob, TweenInfo.new(0.15), { Position = UDim2.new(0, 2, 0.5, -6) }):Play()
+        end
+    end
+    render()
+
+    local btn = Instance.new("TextButton")
+    btn.Size = UDim2.new(1, 0, 1, 0); btn.BackgroundTransparency = 1
+    btn.Text = ""; btn.ZIndex = 15; btn.Parent = row
+    btn.MouseButton1Click:Connect(function()
+        on = not on
+        render()
+        callback(on)
+    end)
+    return row
+end
+
+local function makeDropdownRow(label, options, initial, callback)
+    local row = Instance.new("Frame")
+    row.Size = UDim2.new(1, 0, 0, 28)
+    row.BackgroundColor3 = CONFIG.BG
+    row.BackgroundTransparency = 0.35
+    row.BorderSizePixel = 0
+    row.ZIndex = 12
+    row.Parent = Scroll
+    local rc = Instance.new("UICorner"); rc.CornerRadius = UDim.new(0, 5); rc.Parent = row
+
+    local lbl = Instance.new("TextLabel")
+    lbl.Size = UDim2.new(1, -100, 1, 0); lbl.Position = UDim2.new(0, 8, 0, 0)
+    lbl.BackgroundTransparency = 1; lbl.Text = label
+    lbl.TextColor3 = CONFIG.TEXT; lbl.Font = Enum.Font.Code
+    lbl.TextSize = 10; lbl.TextXAlignment = Enum.TextXAlignment.Left
+    lbl.ZIndex = 13; lbl.Parent = row
+
+    local value = initial
+    local valueBtn = Instance.new("TextButton")
+    valueBtn.Size = UDim2.new(0, 88, 0, 20); valueBtn.Position = UDim2.new(1, -94, 0.5, -10)
+    valueBtn.BackgroundColor3 = CONFIG.SURFACE
+    valueBtn.Text = value
+    valueBtn.TextColor3 = CONFIG.ACCENT
+    valueBtn.Font = Enum.Font.Code
+    valueBtn.TextSize = 9
+    valueBtn.ZIndex = 13
+    valueBtn.Parent = row
+    local vc = Instance.new("UICorner"); vc.CornerRadius = UDim.new(0, 4); vc.Parent = valueBtn
+    local vs = Instance.new("UIStroke"); vs.Color = CONFIG.ACCENT_DIM; vs.Thickness = 1; vs.Parent = valueBtn
+
+    local idx = 1
+    for i, o in ipairs(options) do if o == initial then idx = i; break end end
+
+    valueBtn.MouseButton1Click:Connect(function()
+        idx = idx % #options + 1
+        value = options[idx]
+        valueBtn.Text = value
+        callback(value)
+    end)
+    return row
+end
+
+-- ─── OPTIONS ───────────────────────────────────────────────────
+makeToggleRow("AIMBOT", false, function(on)
+    state.aimbot = on
+    setStatus(on and "aimbot on" or "aimbot off", on and CONFIG.GREEN or CONFIG.DIM)
+end)
+
+makeDropdownRow("AIM TRIGGER", { "TOGGLE", "HOLD" }, state.aimMode, function(v)
+    state.aimMode = v
+    state.aimHeld = false
+    setStatus("trigger → " .. v, CONFIG.ACCENT)
+end)
+
+makeDropdownRow("TARGET PART", PART_ORDER, state.aimPart, function(v)
+    state.aimPart = v
+    setStatus("target part → " .. v, CONFIG.ACCENT)
+end)
+
+makeToggleRow("AIM ALL IN FOV", false, function(on) state.aimAll = on end)
+makeToggleRow("VISIBILITY CHECK", false, function(on) state.visibleCheck = on end)
+makeToggleRow("FOV CIRCLE", false, function(on) state.fovCircle = on end)
+makeToggleRow("ESP", false, function(on)
+    state.esp = on
+    setStatus(on and "esp on" or "esp off", on and CONFIG.GREEN or CONFIG.DIM)
+end)
+makeToggleRow("ESP BOX", true, function(on) state.espBox = on end)
+makeToggleRow("ESP NAME", true, function(on) state.espName = on end)
+makeToggleRow("ESP HEALTH", true, function(on) state.espHealth = on end)
+makeToggleRow("ESP DISTANCE", true, function(on) state.espDistance = on end)
+makeToggleRow("ESP TRACER", true, function(on) state.espTracer = on end)
+makeToggleRow("ESP FILL", false, function(on) state.espFill = on end)
+makeToggleRow("ESP RAINBOW", false, function(on) state.rainbow = on end)
+makeToggleRow("TEAM CHECK", true, function(on) state.teamCheck = on end)
+
+-- ─── TOGGLE BUTTON (draggable, mouse+touch) ────────────────────
+local Toggle = Instance.new("TextButton")
+Toggle.Name = "AimToggle"
+Toggle.Size = UDim2.new(0, 46, 0, 46)
+Toggle.Position = UDim2.new(0, 14, 0.5, -23)
+Toggle.BackgroundColor3 = CONFIG.ACCENT_DIM
+Toggle.BackgroundTransparency = 0.1
+Toggle.Text = "🎯"
+Toggle.TextColor3 = CONFIG.TEXT
+Toggle.Font = Enum.Font.GothamBold
+Toggle.TextSize = 20
+Toggle.ZIndex = 20
+Toggle.Parent = ScreenGui
+local tgc = Instance.new("UICorner"); tgc.CornerRadius = UDim.new(1, 0); tgc.Parent = Toggle
+local tgs = Instance.new("UIStroke"); tgs.Color = CONFIG.ACCENT; tgs.Thickness = 2; tgs.Parent = Toggle
+
+task.spawn(function()
+    while Toggle.Parent do
+        pcall(function()
+            TweenService:Create(tgs, TweenInfo.new(1.2, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut),
+                { Transparency = 0.2 }):Play()
+        end)
+        task.wait(1.2)
+        if not Toggle.Parent then break end
+        pcall(function()
+            TweenService:Create(tgs, TweenInfo.new(1.2, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut),
+                { Transparency = 0.7 }):Play()
+        end)
+        task.wait(1.2)
+    end
+end)
+
+-- hold-mode support: hold on toggle button while HOLD mode active
+local function isHoldMode() return state.aimMode == "HOLD" end
+
+local tDragging = false
+local tDragStart, tStartPos
+local tLastClick = 0
+
+Toggle.InputBegan:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+        tDragging = true
+        tDragStart = input.Position
+        tStartPos = Toggle.Position
+        if isHoldMode() then state.aimHeld = true end
+        input.Changed:Connect(function()
+            if input.UserInputState == Enum.UserInputState.End then
+                tDragging = false
+                if isHoldMode() then state.aimHeld = false end
+            end
+        end)
+    end
+end)
+UserInputService.InputChanged:Connect(function(input)
+    if tDragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+        local delta = input.Position - tDragStart
+        Toggle.Position = UDim2.new(tStartPos.X.Scale, tStartPos.X.Offset + delta.X, tStartPos.Y.Scale, tStartPos.Y.Offset + delta.Y)
+    end
+end)
+
+Toggle.MouseButton1Click:Connect(function()
+    if isHoldMode() then
+        -- hold mode: tapping toggles aimbot master switch (not hold)
+        state.aimbot = not state.aimbot
+        setStatus(state.aimbot and "aimbot on (hold to aim)" or "aimbot off", state.aimbot and CONFIG.GREEN or CONFIG.DIM)
+        return
+    end
+    local now = tick()
+    if now - tLastClick < 0.15 then return end
+    tLastClick = now
+    Main.Visible = not Main.Visible
+    if Main.Visible then setStatus("panel open", CONFIG.GREEN) end
+end)
+
+CloseBtn.MouseButton1Click:Connect(function()
+    Main.Visible = false
+end)
+
+-- ─── STARTUP CREDIT TOAST (centered, avatar) ───────────────────
+local function fetchOwnerAvatar()
+    local ok, res = pcall(function()
+        return HttpService:RequestAsync({
+            Url = "https://users.roblox.com/v1/usernames/users",
+            Method = "POST",
+            Headers = { ["Content-Type"] = "application/json", ["Accept"] = "application/json" },
+            Body = HttpService:JSONEncode({ usernames = { CONFIG.OWNER_CREDIT }, excludeBannedUsers = false }),
+        })
+    end)
+    if not ok or not res or not res.Success or not res.Body or #res.Body == 0 then return nil end
+    local ok2, data = pcall(function() return HttpService:JSONDecode(res.Body) end)
+    if not ok2 or not data or not data.data or #data.data == 0 then return nil end
+    local userId = data.data[1].id
+    local headshot = "rbxassetid://0"
+    pcall(function()
+        local hOk, hRes = HttpService:GetAsync(
+            "https://thumbnails.roblox.com/v1/users/avatar-headshot?userIds=" .. tostring(userId) ..
+            "&size=150x150&format=Png&isCircular=false", true,
+            { ["Accept"] = "application/json" })
+        if hOk and hRes then
+            local d = HttpService:JSONDecode(hRes)
+            if d.data and d.data[1] and d.data[1].imageUrl then headshot = d.data[1].imageUrl end
+        end
+    end)
+    return headshot
+end
+
+task.spawn(function()
+    local avatar = fetchOwnerAvatar()
+
+    local Toast = Instance.new("Frame")
+    Toast.Name = "StartupToast"
+    Toast.Size = UDim2.new(0, 260, 0, 76)
+    Toast.Position = UDim2.new(0.5, -130, 0.5, -140)
+    Toast.BackgroundColor3 = CONFIG.SURFACE
+    Toast.BackgroundTransparency = 0.05
+    Toast.BorderSizePixel = 0
+    Toast.ZIndex = 50
+    Toast.Parent = ScreenGui
+    local tc = Instance.new("UICorner"); tc.CornerRadius = UDim.new(0, 10); tc.Parent = Toast
+    local ts = Instance.new("UIStroke"); ts.Color = CONFIG.ACCENT; ts.Thickness = 1.5; ts.Transparency = 0.3; ts.Parent = Toast
+
+    local Av = Instance.new("ImageLabel")
+    Av.Size = UDim2.new(0, 54, 0, 54)
+    Av.Position = UDim2.new(0, 10, 0.5, -27)
+    Av.BackgroundColor3 = CONFIG.BG
+    Av.BorderSizePixel = 0
+    Av.Image = avatar or "rbxassetid://0"
+    Av.ZIndex = 51
+    Av.Parent = Toast
+    local ac = Instance.new("UICorner"); ac.CornerRadius = UDim.new(1, 0); ac.Parent = Av
+    local as = Instance.new("UIStroke"); as.Color = CONFIG.ACCENT; as.Thickness = 1.5; as.Parent = Av
+
+    local Name = Instance.new("TextLabel")
+    Name.Size = UDim2.new(1, -76, 0, 20)
+    Name.Position = UDim2.new(0, 70, 0, 10)
+    Name.BackgroundTransparency = 1
+    Name.Text = "blood aim"
+    Name.TextColor3 = CONFIG.TEXT
+    Name.Font = Enum.Font.GothamBold
+    Name.TextSize = 13
+    Name.TextXAlignment = Enum.TextXAlignment.Left
+    Name.ZIndex = 51
+    Name.Parent = Toast
+
+    local Credit = Instance.new("TextLabel")
+    Credit.Size = UDim2.new(1, -76, 0, 16)
+    Credit.Position = UDim2.new(0, 70, 0, 30)
+    Credit.BackgroundTransparency = 1
+    Credit.Text = "credits: " .. CONFIG.OWNER_CREDIT
+    Credit.TextColor3 = CONFIG.ACCENT
+    Credit.Font = Enum.Font.Code
+    Credit.TextSize = 11
+    Credit.TextXAlignment = Enum.TextXAlignment.Left
+    Credit.ZIndex = 51
+    Credit.Parent = Toast
+
+    local Sub = Instance.new("TextLabel")
+    Sub.Size = UDim2.new(1, -76, 0, 14)
+    Sub.Position = UDim2.new(0, 70, 0, 48)
+    Sub.BackgroundTransparency = 1
+    Sub.Text = PLATFORM == "mobile" and "mobile build loaded" or "pc build loaded"
+    Sub.TextColor3 = CONFIG.DIM
+    Sub.Font = Enum.Font.Code
+    Sub.TextSize = 10
+    Sub.TextXAlignment = Enum.TextXAlignment.Left
+    Sub.ZIndex = 51
+    Sub.Parent = Toast
+
+    -- fade in
+    Toast.BackgroundTransparency = 1
+    Av.ImageTransparency = 1
+    Name.TextTransparency = 1
+    Credit.TextTransparency = 1
+    Sub.TextTransparency = 1
+    ts.Transparency = 1
+    TweenService:Create(Toast, TweenInfo.new(0.4, Enum.EasingStyle.Quad, Enum.EasingDirection.Out),
+        { BackgroundTransparency = 0.05 }):Play()
+    TweenService:Create(ts, TweenInfo.new(0.4), { Transparency = 0.3 }):Play()
+    TweenService:Create(Av, TweenInfo.new(0.4), { ImageTransparency = 0 }):Play()
+    TweenService:Create(Name, TweenInfo.new(0.4), { TextTransparency = 0 }):Play()
+    TweenService:Create(Credit, TweenInfo.new(0.4), { TextTransparency = 0 }):Play()
+    TweenService:Create(Sub, TweenInfo.new(0.4), { TextTransparency = 0 }):Play()
+
+    task.wait(4)
+    if Toast.Parent then
+        TweenService:Create(Toast, TweenInfo.new(0.5, Enum.EasingStyle.Quad, Enum.EasingDirection.In),
+            { BackgroundTransparency = 1 }):Play()
+        TweenService:Create(ts, TweenInfo.new(0.5), { Transparency = 1 }):Play()
+        TweenService:Create(Av, TweenInfo.new(0.5), { ImageTransparency = 1 }):Play()
+        TweenService:Create(Name, TweenInfo.new(0.5), { TextTransparency = 1 }):Play()
+        TweenService:Create(Credit, TweenInfo.new(0.5), { TextTransparency = 1 }):Play()
+        TweenService:Create(Sub, TweenInfo.new(0.5), { TextTransparency = 1 }):Play()
+        task.wait(0.6)
+        if Toast.Parent then Toast:Destroy() end
+    end
+end)
+
+-- ─── PLATFORM TOAST (top-right) ────────────────────────────────
+task.spawn(function()
+    task.wait(0.5)
+    local PlatToast = Instance.new("Frame")
+    PlatToast.Name = "PlatformToast"
+    PlatToast.Size = UDim2.new(0, 150, 0, 36)
+    PlatToast.Position = UDim2.new(1, -160, 0, 12)
+    PlatToast.BackgroundColor3 = CONFIG.SURFACE
+    PlatToast.BackgroundTransparency = 0.05
+    PlatToast.BorderSizePixel = 0
+    PlatToast.ZIndex = 50
+    PlatToast.Parent = ScreenGui
+    local pc = Instance.new("UICorner"); pc.CornerRadius = UDim.new(0, 8); pc.Parent = PlatToast
+    local pst = Instance.new("UIStroke"); pst.Color = CONFIG.ACCENT; pst.Thickness = 1.5; pst.Transparency = 0.3; pst.Parent = PlatToast
+
+    local pdot = Instance.new("Frame")
+    pdot.Size = UDim2.new(0, 8, 0, 8); pdot.Position = UDim2.new(0, 12, 0.5, -4)
+    pdot.BackgroundColor3 = CONFIG.GREEN; pdot.BorderSizePixel = 0
+    pdot.ZIndex = 51; pdot.Parent = PlatToast
+    local pdc = Instance.new("UICorner"); pdc.CornerRadius = UDim.new(1, 0); pdc.Parent = pdot
+
+    local pText = Instance.new("TextLabel")
+    pText.Size = UDim2.new(1, -30, 1, 0); pText.Position = UDim2.new(0, 26, 0, 0)
+    pText.BackgroundTransparency = 1
+    pText.Text = "detected / " .. PLATFORM
+    pText.TextColor3 = CONFIG.TEXT
+    pText.Font = Enum.Font.Code
+    pText.TextSize = 11
+    pText.TextXAlignment = Enum.TextXAlignment.Left
+    pText.ZIndex = 51
+    pText.Parent = PlatToast
+
+    -- slide in from right
+    PlatToast.Position = UDim2.new(1, 10, 0, 12)
+    TweenService:Create(PlatToast, TweenInfo.new(0.35, Enum.EasingStyle.Quad, Enum.EasingDirection.Out),
+        { Position = UDim2.new(1, -160, 0, 12) }):Play()
+
+    task.wait(4)
+    if PlatToast.Parent then
+        TweenService:Create(PlatToast, TweenInfo.new(0.35, Enum.EasingStyle.Quad, Enum.EasingDirection.In),
+            { Position = UDim2.new(1, 10, 0, 12) }):Play()
+        task.wait(0.4)
+        if PlatToast.Parent then PlatToast:Destroy() end
+    end
+end)
+
+-- ─── INIT ──────────────────────────────────────────────────────
+setStatus("toggle 🎯 to open · " .. PLATFORM, CONFIG.DIM)
