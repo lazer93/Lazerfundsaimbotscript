@@ -2,14 +2,13 @@
 -- LocalScript · StarterPlayerScripts or executor (works on mobile + PC)
 --
 -- Credit: LAZERFUNDS (Discord logo instead of avatar headshot).
--- Everything else carries from the previous build:
---   · startup credit toast (Discord logo + "credits: LAZERFUNDS")
---   · platform toast top-right ("detected / pc" or "detected / mobile")
---   · aimbot with TARGET PART dropdown + AIM TRIGGER (TOGGLE / HOLD)
---   · ESP (box, name, health, distance, tracer, fill, rainbow, team check)
---   · live "● PREMIUM" status pill
---   · draggable panel + draggable toggle, mouse + touch
---   · smooth per-frame CFrame lerp
+-- Changelog this build:
+--   · AIM FOV slider (30..300, live-adjusts FOV circle radius)
+--   · WALL CHECK — raycast LOS from camera to target part, occluders block
+--   · tracers anchor at screen center (AnchorPoint 0,0.5) and end at box top-center
+--   · ESP health number (hp) drawn on the health bar
+--   · jitter removed: character lookups cached per-frame, color writes only on state flip
+--   · FRIEND CHECK — GetFriendsAsync on local player, cached, skips friends in aimbot + ESP
 
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
@@ -25,8 +24,6 @@ local Camera = Workspace.CurrentCamera
 local CONFIG = {
     UI_NAME = "blood_aim_ui",
     CREDIT_NAME = "LAZERFUNDS",
-    -- Discord logo — official Discord mark, white on transparent.
-    -- Using the widely-cached asset id for the Discord logo.
     DISCORD_LOGO = "rbxassetid://14014624913",
     ACCENT = Color3.fromRGB(224, 27, 36),
     ACCENT_DIM = Color3.fromRGB(139, 15, 22),
@@ -38,12 +35,15 @@ local CONFIG = {
     GREEN = Color3.fromRGB(63, 185, 80),
     WARN = Color3.fromRGB(210, 153, 34),
     DISCORD_BLURPLE = Color3.fromRGB(88, 101, 242),
+    FOV_MIN = 30,
+    FOV_MAX = 300,
     FOV_RADIUS = 90,
     SMOOTHING = 0.14,
     MAX_DISTANCE = 800,
     ESP_COLOR = Color3.fromRGB(255, 60, 60),
     TRACER_COLOR = Color3.fromRGB(224, 27, 36),
     RAINBOW_SPEED = 0.4,
+    FRIEND_REFRESH = 30,   -- seconds between friend list refreshes
 }
 
 local PART_ORDER = {
@@ -69,7 +69,8 @@ local state = {
     aimAll = false,
     aimPart = "Head",
     aimMode = "TOGGLE",
-    visibleCheck = false,
+    wallCheck = false,
+    friendCheck = true,
     fovCircle = false,
     espBox = true,
     espName = true,
@@ -82,8 +83,47 @@ local state = {
     espCache = {},
     aimTarget = nil,
     fovCircleObj = nil,
+    fovStroke = nil,
     holdActive = false,
 }
+
+-- ─── FRIEND CACHE ──────────────────────────────────────────────
+local friends = {}          -- [userId] = true
+local friendsReady = false
+local lastFriendFetch = 0
+
+local function fetchFriends()
+    lastFriendFetch = tick()
+    friends = {}
+    if not state.friendCheck then
+        friendsReady = true
+        return
+    end
+    local ok, pages = pcall(function() return Players:GetFriendsAsync(LocalPlayer.UserId) end)
+    if not ok or not pages then
+        friendsReady = true
+        return
+    end
+    task.spawn(function()
+        local ok2 = pcall(function()
+            while true do
+                for _, info in ipairs(pages:GetCurrentPage()) do
+                    friends[info.Id] = true
+                end
+                if pages.IsFinished then break end
+                pages:AdvanceToNextPageAsync()
+            end
+        end)
+        friendsReady = true
+    end)
+end
+
+task.spawn(fetchFriends)
+
+local function isFriend(plr)
+    if not state.friendCheck then return false end
+    return friends[plr.UserId] == true
+end
 
 -- ─── CLEANUP ───────────────────────────────────────────────────
 local old = PlayerGui:FindFirstChild(CONFIG.UI_NAME)
@@ -107,6 +147,13 @@ fovCircle.Parent = ScreenGui
 local fovCorner = Instance.new("UICorner"); fovCorner.CornerRadius = UDim.new(1, 0); fovCorner.Parent = fovCircle
 local fovStroke = Instance.new("UIStroke"); fovStroke.Color = CONFIG.ACCENT; fovStroke.Thickness = 1.5; fovStroke.Transparency = 0.3; fovStroke.Parent = fovCircle
 state.fovCircleObj = fovCircle
+state.fovStroke = fovStroke
+
+local function setFovRadius(radius)
+    CONFIG.FOV_RADIUS = radius
+    fovCircle.Size = UDim2.new(0, radius * 2, 0, radius * 2)
+    fovCircle.Position = UDim2.new(0.5, -radius, 0.5, -radius)
+end
 
 -- ─── WORLD TO SCREEN ───────────────────────────────────────────
 local function worldToScreen(vec3)
@@ -115,13 +162,40 @@ local function worldToScreen(vec3)
     return Vector2.new(screen.X, screen.Y), screen.Z
 end
 
-local function getPartForPlayer(plr)
+-- ─── CHARACTER CACHE (anti-jitter) ─────────────────────────────
+local charCache = {}
+
+local function getChar(plr)
+    local c = charCache[plr]
+    if c and c.char == plr.Character and c.char ~= nil then
+        if c.root and c.root.Parent == c.char and c.head and c.head.Parent == c.char then
+            return c
+        end
+    end
     local char = plr.Character
-    if not char then return nil end
+    if not char then
+        charCache[plr] = nil
+        return nil
+    end
+    c = {
+        char = char,
+        head = char:FindFirstChild("Head"),
+        root = char:FindFirstChild("HumanoidRootPart"),
+        hum = char:FindFirstChildOfClass("Humanoid"),
+    }
+    charCache[plr] = c
+    return c
+end
+
+Players.PlayerRemoving:Connect(function(plr) charCache[plr] = nil end)
+
+local function getPartForPlayer(plr)
+    local c = getChar(plr)
+    if not c or not c.char then return nil end
     if state.aimPart == "Nearest" then
         local best, bestDist = nil, math.huge
         local camPos = Camera.CFrame.Position
-        for _, desc in ipairs(char:GetDescendants()) do
+        for _, desc in ipairs(c.char:GetDescendants()) do
             if desc:IsA("BasePart") and desc.Name ~= "HumanoidRootPart" then
                 local d = (desc.Position - camPos).Magnitude
                 if d < bestDist then bestDist = d; best = desc end
@@ -129,43 +203,59 @@ local function getPartForPlayer(plr)
         end
         return best
     end
-    return char:FindFirstChild(state.aimPart)
+    return c.char:FindFirstChild(state.aimPart)
 end
 
-local function isVisible(part)
-    if not state.visibleCheck then return true end
+-- ─── WALL CHECK (raycast LOS) ──────────────────────────────────
+local function hasLineOfSight(part)
+    if not state.wallCheck then return true end
     local camPos = Camera.CFrame.Position
     local params = RaycastParams.new()
     params.FilterType = Enum.RaycastFilterType.Exclude
-    local char = LocalPlayer.Character
-    params.FilterDescendantsInstances = char and char:GetDescendants() or {}
-    local res = Workspace:Raycast(camPos, part.Position - camPos, params)
+    local excl = {}
+    local myChar = LocalPlayer.Character
+    if myChar then
+        for _, d in ipairs(myChar:GetDescendants()) do
+            if d:IsA("BasePart") then table.insert(excl, d) end
+        end
+    end
+    local tChar = part.Parent
+    if tChar then
+        for _, d in ipairs(tChar:GetDescendants()) do
+            if d:IsA("BasePart") then table.insert(excl, d) end
+        end
+    end
+    params.FilterDescendantsInstances = excl
+    local dir = part.Position - camPos
+    local res = Workspace:Raycast(camPos, dir, params)
     if not res then return true end
-    return res.Instance:IsDescendantOf(part.Parent)
+    return false
 end
 
 local function isEnemy(plr)
     if plr == LocalPlayer then return false end
-    if not state.teamCheck then return true end
-    local myTeam = LocalPlayer.Team
-    if myTeam and plr.Team == myTeam then return false end
+    if state.teamCheck then
+        local myTeam = LocalPlayer.Team
+        if myTeam and plr.Team == myTeam then return false end
+    end
+    if isFriend(plr) then return false end
     return true
 end
 
 -- ─── AIMBOT ────────────────────────────────────────────────────
 local function getTargets()
     local list = {}
+    local center = Vector2.new(Camera.ViewportSize.X / 2, Camera.ViewportSize.Y / 2)
     for _, plr in ipairs(Players:GetPlayers()) do
-        if isEnemy(plr) and plr.Character then
+        if isEnemy(plr) then
             local part = getPartForPlayer(plr)
             if part then
                 local screenPos, depth = worldToScreen(part.Position)
                 if screenPos and depth > 0 then
-                    local center = Vector2.new(Camera.ViewportSize.X / 2, Camera.ViewportSize.Y / 2)
                     local dist = (screenPos - center).Magnitude
                     if dist <= CONFIG.FOV_RADIUS then
                         local worldDist = (part.Position - Camera.CFrame.Position).Magnitude
-                        if worldDist <= CONFIG.MAX_DISTANCE then
+                        if worldDist <= CONFIG.MAX_DISTANCE and hasLineOfSight(part) then
                             table.insert(list, { plr = plr, part = part, screen = screenPos, dist = dist, worldDist = worldDist })
                         end
                     end
@@ -203,10 +293,8 @@ RunService.RenderStepped:Connect(function()
         state.aimTarget = targets[1].plr
     else
         local target = targets[1]
-        if isVisible(target.part) then
-            aimAtPart(target.part)
-            state.aimTarget = target.plr
-        end
+        aimAtPart(target.part)
+        state.aimTarget = target.plr
     end
 end)
 
@@ -262,6 +350,16 @@ local function createESP(plr)
     healthBar.ZIndex = 5
     healthBar.Parent = healthBg
 
+    local healthNum = Instance.new("TextLabel")
+    healthNum.Name = "HealthNum"
+    healthNum.BackgroundTransparency = 1
+    healthNum.TextColor3 = CONFIG.TEXT
+    healthNum.Font = Enum.Font.Code
+    healthNum.TextSize = 9
+    healthNum.TextStrokeTransparency = 0.3
+    healthNum.ZIndex = 6
+    healthNum.Parent = box
+
     local distLbl = Instance.new("TextLabel")
     distLbl.Name = "Dist"
     distLbl.BackgroundTransparency = 1
@@ -277,12 +375,14 @@ local function createESP(plr)
     tracer.BackgroundColor3 = CONFIG.TRACER_COLOR
     tracer.BorderSizePixel = 0
     tracer.ZIndex = 3
+    tracer.AnchorPoint = Vector2.new(0, 0.5)
     tracer.Parent = ESPFolder
 
     state.espCache[plr] = {
         box = box, stroke = boxStroke, fill = fill,
         name = nameLbl, healthBg = healthBg, health = healthBar,
-        dist = distLbl, tracer = tracer,
+        healthNum = healthNum, dist = distLbl, tracer = tracer,
+        _wasRainbow = false,
     }
 end
 
@@ -307,103 +407,112 @@ local function updateESP()
     end
     local viewport = Camera.ViewportSize
     local center = Vector2.new(viewport.X / 2, viewport.Y / 2)
+    local rainbowNow = state.rainbow
+    local hue = rainbowNow and ((tick() * CONFIG.RAINBOW_SPEED) % 1) or nil
 
     for _, plr in ipairs(Players:GetPlayers()) do
-        if plr ~= LocalPlayer and plr.Character and isEnemy(plr) then
-            createESP(plr)
-            local e = state.espCache[plr]
-            local char = plr.Character
-            local head = char:FindFirstChild("Head")
-            local root = char:FindFirstChild("HumanoidRootPart")
-            local hum = char:FindFirstChildOfClass("Humanoid")
-            if head and root and hum then
-                local topPos, topDepth = worldToScreen(head.Position + Vector3.new(0, 1.5, 0))
-                local botPos, botDepth = worldToScreen(root.Position - Vector3.new(0, 3, 0))
-                if topPos and botPos and topDepth > 0 and botDepth > 0 then
-                    local height = math.abs(botPos.Y - topPos.Y)
-                    local width = height * 0.55
-                    local x = topPos.X - width / 2
-                    local y = topPos.Y
+        if plr ~= LocalPlayer and isEnemy(plr) then
+            local c = getChar(plr)
+            if c and c.head and c.root and c.hum then
+                createESP(plr)
+                local e = state.espCache[plr]
+                local char = c.char
+                local head = char:FindFirstChild("Head")
+                local root = char:FindFirstChild("HumanoidRootPart")
+                local hum = char:FindFirstChildOfClass("Humanoid")
+                if head and root and hum then
+                    local topPos, topDepth = worldToScreen(head.Position + Vector3.new(0, 1.5, 0))
+                    local botPos, botDepth = worldToScreen(root.Position - Vector3.new(0, 3, 0))
+                    if topPos and botPos and topDepth > 0 and botDepth > 0 then
+                        local height = math.abs(botPos.Y - topPos.Y)
+                        local width = height * 0.55
+                        local x = topPos.X - width / 2
+                        local y = topPos.Y
 
-                    e.box.Visible = state.espBox
-                    e.box.Position = UDim2.new(0, x, 0, y)
-                    e.box.Size = UDim2.new(0, width, 0, height)
-                    e.box.BackgroundTransparency = state.espFill and 0.8 or 1
-                    e.fill.Visible = state.espFill
-                    e.fill.BackgroundColor3 = e.stroke.Color
+                        e.box.Visible = state.espBox
+                        e.box.Position = UDim2.new(0, x, 0, y)
+                        e.box.Size = UDim2.new(0, width, 0, height)
+                        e.box.BackgroundTransparency = state.espFill and 0.8 or 1
+                        e.fill.Visible = state.espFill
 
-                    e.name.Visible = state.espName
-                    e.name.Text = plr.Name
-                    e.name.Size = UDim2.new(0, 160, 0, 14)
-                    e.name.Position = UDim2.new(0.5, -80, 0, -16)
-                    e.name.TextXAlignment = Enum.TextXAlignment.Center
+                        e.name.Visible = state.espName
+                        e.name.Text = plr.Name
+                        e.name.Size = UDim2.new(0, 160, 0, 14)
+                        e.name.Position = UDim2.new(0.5, -80, 0, -16)
+                        e.name.TextXAlignment = Enum.TextXAlignment.Center
 
-                    e.healthBg.Visible = state.espHealth
-                    e.healthBg.Position = UDim2.new(0, -6, 0, 0)
-                    e.healthBg.Size = UDim2.new(0, 4, 0, height)
-                    e.healthBg.BackgroundColor3 = Color3.fromRGB(20, 20, 20)
-                    e.healthBg.ZIndex = 4
-                    e.health.Visible = state.espHealth
-                    local hp = hum.Health / hum.MaxHealth
-                    e.health.Position = UDim2.new(0, 0, 1, -hp * height)
-                    e.health.Size = UDim2.new(0, 4, 0, hp * height)
-                    e.health.BackgroundColor3 = Color3.fromRGB(255 * (1 - hp), 200 * hp, 60)
+                        e.healthBg.Visible = state.espHealth
+                        e.healthBg.Position = UDim2.new(0, -6, 0, 0)
+                        e.healthBg.Size = UDim2.new(0, 4, 0, height)
+                        e.health.Visible = state.espHealth
+                        local hp = math.clamp(hum.Health / math.max(hum.MaxHealth, 1), 0, 1)
+                        e.health.Position = UDim2.new(0, 0, 1, -hp * height)
+                        e.health.Size = UDim2.new(0, 4, 0, hp * height)
+                        e.health.BackgroundColor3 = Color3.fromRGB(255 * (1 - hp), 200 * hp, 60)
 
-                    e.dist.Visible = state.espDistance
-                    local dist = (root.Position - Camera.CFrame.Position).Magnitude
-                    e.dist.Text = string.format("%d studs", math.floor(dist))
-                    e.dist.Size = UDim2.new(0, 100, 0, 12)
-                    e.dist.Position = UDim2.new(0.5, -50, 1, 2)
-                    e.dist.TextXAlignment = Enum.TextXAlignment.Center
+                        e.healthNum.Visible = state.espHealth
+                        e.healthNum.Text = string.format("%d", math.floor(hum.Health))
+                        e.healthNum.Size = UDim2.new(0, 40, 0, 12)
+                        e.healthNum.Position = UDim2.new(0, -44, 1, -hp * height - 6)
+                        e.healthNum.TextXAlignment = Enum.TextXAlignment.Right
 
-                    e.tracer.Visible = state.espTracer
-                    if state.espTracer then
-                        local from = center
-                        local to = Vector2.new(x + width / 2, y)
-                        local delta = to - from
-                        local length = delta.Magnitude
-                        local angle = math.deg(math.atan2(delta.Y, delta.X))
-                        e.tracer.Position = UDim2.new(0, from.X, 0, from.Y)
-                        e.tracer.Size = UDim2.new(0, length, 0, 1)
-                        e.tracer.Rotation = angle
-                        e.tracer.AnchorPoint = Vector2.new(0, 0.5)
-                    end
+                        e.dist.Visible = state.espDistance
+                        local dist = (root.Position - Camera.CFrame.Position).Magnitude
+                        e.dist.Text = string.format("%d studs", math.floor(dist))
+                        e.dist.Size = UDim2.new(0, 100, 0, 12)
+                        e.dist.Position = UDim2.new(0.5, -50, 1, 2)
+                        e.dist.TextXAlignment = Enum.TextXAlignment.Center
 
-                    if state.rainbow then
-                        local hue = (tick() * CONFIG.RAINBOW_SPEED) % 1
-                        local col = Color3.fromHSV(hue, 0.85, 1)
-                        e.stroke.Color = col
-                        e.name.TextColor3 = col
-                        e.tracer.BackgroundColor3 = col
+                        e.tracer.Visible = state.espTracer
+                        if state.espTracer then
+                            local from = center
+                            local to = Vector2.new(x + width / 2, y)
+                            local delta = to - from
+                            local length = delta.Magnitude
+                            local angle = math.deg(math.atan2(delta.Y, delta.X))
+                            e.tracer.Position = UDim2.new(0, from.X, 0, from.Y)
+                            e.tracer.Size = UDim2.new(0, length, 0, 1)
+                            e.tracer.Rotation = angle
+                            e.tracer.AnchorPoint = Vector2.new(0, 0.5)
+                        end
+
+                        if rainbowNow and hue then
+                            local col = Color3.fromHSV(hue, 0.85, 1)
+                            e.stroke.Color = col
+                            e.name.TextColor3 = col
+                            e.tracer.BackgroundColor3 = col
+                        elseif not rainbowNow and e._wasRainbow == true then
+                            e.stroke.Color = CONFIG.ESP_COLOR
+                            e.name.TextColor3 = CONFIG.TEXT
+                            e.tracer.BackgroundColor3 = CONFIG.TRACER_COLOR
+                        end
+                        e._wasRainbow = rainbowNow
                     else
-                        e.stroke.Color = CONFIG.ESP_COLOR
-                        e.name.TextColor3 = CONFIG.TEXT
-                        e.tracer.BackgroundColor3 = CONFIG.TRACER_COLOR
+                        e.box.Visible = false
+                        e.name.Visible = false
+                        e.healthBg.Visible = false
+                        e.health.Visible = false
+                        e.healthNum.Visible = false
+                        e.dist.Visible = false
+                        e.tracer.Visible = false
                     end
-                else
-                    e.box.Visible = false
-                    e.name.Visible = false
-                    e.healthBg.Visible = false
-                    e.health.Visible = false
-                    e.dist.Visible = false
-                    e.tracer.Visible = false
                 end
             end
         end
     end
     for plr in pairs(state.espCache) do
-        if not plr.Parent or not plr.Character then removeESP(plr) end
+        if not plr.Parent or not plr.Character or isFriend(plr) then removeESP(plr) end
     end
 end
 
 RunService.RenderStepped:Connect(updateESP)
 Players.PlayerRemoving:Connect(function(plr) removeESP(plr) end)
 
--- ─── MAIN PANEL (240x320) ──────────────────────────────────────
+-- ─── MAIN PANEL (240x448) ──────────────────────────────────────
 local Main = Instance.new("Frame")
 Main.Name = "Main"
-Main.Size = UDim2.new(0, 240, 0, 320)
-Main.Position = UDim2.new(0.5, -120, 0.5, -160)
+Main.Size = UDim2.new(0, 240, 0, 448)
+Main.Position = UDim2.new(0.5, -120, 0.5, -224)
 Main.BackgroundColor3 = CONFIG.SURFACE
 Main.BackgroundTransparency = 0.05
 Main.BorderSizePixel = 0
@@ -619,6 +728,90 @@ local function makeDropdownRow(label, options, initial, callback)
     return row
 end
 
+-- ─── FOV SLIDER ROW ────────────────────────────────────────────
+local function makeSliderRow(label, minV, maxV, initial, callback)
+    local row = Instance.new("Frame")
+    row.Size = UDim2.new(1, 0, 0, 34)
+    row.BackgroundColor3 = CONFIG.BG
+    row.BackgroundTransparency = 0.35
+    row.BorderSizePixel = 0
+    row.ZIndex = 12
+    row.Parent = Scroll
+    local rc = Instance.new("UICorner"); rc.CornerRadius = UDim.new(0, 5); rc.Parent = row
+
+    local lbl = Instance.new("TextLabel")
+    lbl.Size = UDim2.new(1, -48, 0, 14); lbl.Position = UDim2.new(0, 8, 0, 2)
+    lbl.BackgroundTransparency = 1; lbl.Text = label
+    lbl.TextColor3 = CONFIG.TEXT; lbl.Font = Enum.Font.Code
+    lbl.TextSize = 10; lbl.TextXAlignment = Enum.TextXAlignment.Left
+    lbl.ZIndex = 13; lbl.Parent = row
+
+    local valLbl = Instance.new("TextLabel")
+    valLbl.Size = UDim2.new(0, 40, 0, 14); valLbl.Position = UDim2.new(1, -46, 0, 2)
+    valLbl.BackgroundTransparency = 1; valLbl.Text = tostring(initial)
+    valLbl.TextColor3 = CONFIG.ACCENT; valLbl.Font = Enum.Font.Code
+    valLbl.TextSize = 10; valLbl.TextXAlignment = Enum.TextXAlignment.Right
+    valLbl.ZIndex = 13; valLbl.Parent = row
+
+    local track = Instance.new("Frame")
+    track.Size = UDim2.new(1, -16, 0, 6); track.Position = UDim2.new(0, 8, 0, 22)
+    track.BackgroundColor3 = CONFIG.BORDER
+    track.BorderSizePixel = 0
+    track.ZIndex = 13; track.Parent = row
+    local trc = Instance.new("UICorner"); trc.CornerRadius = UDim.new(1, 0); trc.Parent = track
+
+    local fill = Instance.new("Frame")
+    fill.Size = UDim2.new((initial - minV) / (maxV - minV), 0, 1, 0)
+    fill.BackgroundColor3 = CONFIG.ACCENT
+    fill.BorderSizePixel = 0
+    fill.ZIndex = 14; fill.Parent = track
+    local fc = Instance.new("UICorner"); fc.CornerRadius = UDim.new(1, 0); fc.Parent = fill
+
+    local knob = Instance.new("Frame")
+    knob.Size = UDim2.new(0, 12, 0, 12)
+    knob.Position = UDim2.new((initial - minV) / (maxV - minV), -6, 0.5, -6)
+    knob.BackgroundColor3 = CONFIG.TEXT
+    knob.BorderSizePixel = 0
+    knob.ZIndex = 15; knob.Parent = track
+    local kc = Instance.new("UICorner"); kc.CornerRadius = UDim.new(1, 0); kc.Parent = knob
+
+    local value = initial
+    local dragging = false
+
+    local function setFromX(x)
+        local absX = track.AbsolutePosition.X
+        local absW = track.AbsoluteSize.X
+        if absW <= 0 then return end
+        local frac = math.clamp((x - absX) / absW, 0, 1)
+        value = math.floor(minV + frac * (maxV - minV) + 0.5)
+        fill.Size = UDim2.new(frac, 0, 1, 0)
+        knob.Position = UDim2.new(frac, -6, 0.5, -6)
+        valLbl.Text = tostring(value)
+        callback(value)
+    end
+
+    local hit = Instance.new("TextButton")
+    hit.Size = UDim2.new(1, 0, 1, 0); hit.BackgroundTransparency = 1
+    hit.Text = ""; hit.ZIndex = 16; hit.Parent = row
+
+    hit.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = true
+            setFromX(input.Position.X)
+            input.Changed:Connect(function()
+                if input.UserInputState == Enum.UserInputState.End then dragging = false end
+            end)
+        end
+    end)
+    UserInputService.InputChanged:Connect(function(input)
+        if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+            setFromX(input.Position.X)
+        end
+    end)
+
+    return row
+end
+
 -- ─── OPTIONS ───────────────────────────────────────────────────
 makeToggleRow("AIMBOT", false, function(on)
     state.aimbot = on
@@ -631,13 +824,18 @@ makeDropdownRow("AIM TRIGGER", { "TOGGLE", "HOLD" }, state.aimMode, function(v)
     setStatus("trigger → " .. v, CONFIG.ACCENT)
 end)
 
+makeSliderRow("AIM FOV", CONFIG.FOV_MIN, CONFIG.FOV_MAX, CONFIG.FOV_RADIUS, function(v)
+    setFovRadius(v)
+    setStatus("fov → " .. v, CONFIG.ACCENT)
+end)
+
 makeDropdownRow("TARGET PART", PART_ORDER, state.aimPart, function(v)
     state.aimPart = v
     setStatus("target part → " .. v, CONFIG.ACCENT)
 end)
 
 makeToggleRow("AIM ALL IN FOV", false, function(on) state.aimAll = on end)
-makeToggleRow("VISIBILITY CHECK", false, function(on) state.visibleCheck = on end)
+makeToggleRow("WALL CHECK", false, function(on) state.wallCheck = on end)
 makeToggleRow("FOV CIRCLE", false, function(on) state.fovCircle = on end)
 makeToggleRow("ESP", false, function(on)
     state.esp = on
@@ -651,6 +849,11 @@ makeToggleRow("ESP TRACER", true, function(on) state.espTracer = on end)
 makeToggleRow("ESP FILL", false, function(on) state.espFill = on end)
 makeToggleRow("ESP RAINBOW", false, function(on) state.rainbow = on end)
 makeToggleRow("TEAM CHECK", true, function(on) state.teamCheck = on end)
+makeToggleRow("FRIEND CHECK", true, function(on)
+    state.friendCheck = on
+    fetchFriends()
+    setStatus(on and "friend check on" or "friend check off", on and CONFIG.GREEN or CONFIG.DIM)
+end)
 
 -- ─── TOGGLE BUTTON ─────────────────────────────────────────────
 local Toggle = Instance.new("TextButton")
@@ -742,7 +945,6 @@ task.spawn(function()
     local tc = Instance.new("UICorner"); tc.CornerRadius = UDim.new(0, 10); tc.Parent = Toast
     local ts = Instance.new("UIStroke"); ts.Color = CONFIG.DISCORD_BLURPLE; ts.Thickness = 1.5; ts.Transparency = 0.3; ts.Parent = Toast
 
-    -- Discord logo container (blurple rounded square + white mark)
     local LogoBg = Instance.new("Frame")
     LogoBg.Size = UDim2.new(0, 54, 0, 54)
     LogoBg.Position = UDim2.new(0, 10, 0.5, -27)
@@ -798,7 +1000,6 @@ task.spawn(function()
     Sub.ZIndex = 51
     Sub.Parent = Toast
 
-    -- fade in
     Toast.BackgroundTransparency = 1
     LogoBg.BackgroundTransparency = 1
     Logo.ImageTransparency = 1
